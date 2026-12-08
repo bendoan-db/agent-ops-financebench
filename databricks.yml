@@ -1,0 +1,180 @@
+bundle:
+  name: sec_research_agent
+  engine: direct
+
+variables:
+  catalog:
+    # Each target has a default below. To use a different catalog without editing
+    # this file, pass --catalog to scripts/bootstrap.sh (it writes the git-ignored
+    # .databricks/bundle/<target>/variable-overrides.json) or --var catalog=<name>.
+    description: Unity Catalog for project resources (overridden per target)
+  schema:
+    description: Schema within the catalog for resources, traces, and artifacts
+    default: sec_research_agent
+  usage_policy_id:
+    # Serverless usage policy whose custom tags (project, environment) are applied
+    # to serverless usage: Apps, Vector Search, pipelines, Lakebase. A workspace
+    # admin creates it (see docs/usage-tracking.md). Override per target to split
+    # usage by environment.
+    description: Serverless usage policy ID for usage tracking and cost attribution
+    default: ""
+  llm_endpoint:
+    # The chat model every agent in this bundle calls. This is the one place to
+    # bump the model: each app gets it as LLM_ENDPOINT and is granted CAN_QUERY
+    # on it. Evaluate a candidate before changing it (scripts/bump_eval.py); the
+    # PR that changes it is then gated by CI against the current champion.
+    description: Model Serving endpoint for the agents' chat model
+    default: databricks-claude-sonnet-4-5
+  system_prompt_name:
+    # MLflow Prompt Registry entry (Unity Catalog) for the default agent's system
+    # prompt. Text lives in src/agents/default/prompts/system_prompt.md; register
+    # versions with prompts/register.py. The app serves @${var.system_prompt_alias}.
+    description: UC name of the default agent's system prompt
+    default: ${var.catalog}.${var.schema}.default_system_prompt
+  system_prompt_alias:
+    description: Prompt alias the deployed app serves (moved by eval-gated promotion)
+    default: production
+  app_name:
+    # App names are unique per workspace and at most 30 characters (lowercase
+    # letters, digits, hyphens). The default carries the deployer's name so that
+    # several people can deploy the dev target to one workspace; staging and prod
+    # override it with a fixed name. If the resolved name is too long or taken,
+    # set a shorter one in .databricks/bundle/<target>/variable-overrides.json.
+    description: Name of the default agent's Databricks App
+    default: sec-agent-${workspace.current_user.domain_friendly_name}
+
+include:
+  - ./resources/experiment.yml
+  - ./resources/schemas.yml
+  - ./resources/volumes.yml
+  - ./resources/vector_search.yml
+  - ./resources/eval_job.yml
+  - ./resources/financebench_setup_job.yml
+  # Agent memory (Lakebase) is optional and off by default. Uncomment to create
+  # the Lakebase project and connect the app to it; see docs/setup.md section 2e.
+  # - ./resources/lakebase.yml
+
+
+resources:
+  apps:
+    default:
+      name: ${var.app_name}
+      description: "default agent — sec_research_agent"
+      source_code_path: ./src/agents/default
+      config:
+        command: ["uv", "run", "python", "app/start_server.py"]
+        # Runtime env for the deployed app. It lives here rather than in app.yaml
+        # because app.yaml is deployed verbatim (no ${var.*} substitution) and
+        # config.env overrides it anyway.
+        env:
+          - name: CATALOG
+            value: ${var.catalog}
+          - name: SCHEMA
+            value: ${var.schema}
+          - name: MLFLOW_TRACKING_URI
+            value: databricks
+          - name: MLFLOW_EXPERIMENT_ID
+            value_from: experiment
+          - name: LLM_ENDPOINT
+            value: ${var.llm_endpoint}
+          # System prompt from the MLflow Prompt Registry (see prompt_registry.py).
+          - name: SYSTEM_PROMPT_NAME
+            value: ${var.system_prompt_name}
+          - name: SYSTEM_PROMPT_ALIAS
+            value: ${var.system_prompt_alias}
+          # SEC filings retrieval corpus, built by the financebench_setup job
+          # (resources/vector_search.yml, resources/financebench_setup_job.yml).
+          - name: VECTOR_SEARCH_INDEX
+            value: ${var.vector_search_index}
+          - name: SEC_FILINGS_VOLUME
+            value: ${var.sec_filings_volume}
+          # Agent memory is off unless resources/lakebase.yml is included; that
+          # file adds LAKEBASE_ENDPOINT here and the app's Lakebase resource below.
+      # budget_policy_id: ${var.usage_policy_id}  # TODO: wire with scripts/enable_usage_policy.py — see docs/usage-tracking.md
+      resources:
+        - name: "experiment"
+          experiment:
+            experiment_id: ${resources.experiments.experiment.id}
+            permission: "CAN_MANAGE"
+        # The chat model. Follows var.llm_endpoint, so a model bump also moves the
+        # app's permission to the new endpoint.
+        - name: "llm"
+          serving_endpoint:
+            name: ${var.llm_endpoint}
+            permission: CAN_QUERY
+        # Embeds search queries with the index's embedding endpoint.
+        - name: "sec-filings-embeddings"
+          serving_endpoint:
+            name: ${var.vector_search_embedding_endpoint}
+            permission: CAN_QUERY
+        # The app's Unity Catalog access (the project schema for prompts, the
+        # filings volume, the Vector Search index) is not declared here: the index
+        # is created by the financebench_setup job after this deploy, so the app
+        # could not reference it yet. The job's `grant_app_access` task grants it
+        # to the app's service principal.
+
+
+sync:
+  include:
+    - src/agents/**
+  # `include` re-adds gitignored files under src/agents/, so keep local-only
+  # artifacts out explicitly: the uv venv (~800 MB), local .env credentials,
+  # and caches. The app builds its own environment from pyproject.toml/uv.lock.
+  exclude:
+    - src/agents/**/.venv/**
+    - src/agents/**/.env
+    - "**/__pycache__/**"
+    - "**/.ruff_cache/**"
+    - "**/.pytest_cache/**"
+    - src/agents/**/*.db       # local MLflow store (mlflow.db) from runs without a tracking URI
+    - src/agents/**/mlruns/**
+
+targets:
+  dev:
+    default: true
+    # No workspace host here: the Databricks CLI profile you deploy with decides
+    # the workspace (`--profile <name>`).
+    #
+    # No `mode: development`: it force-prefixes resource names (the project schema
+    # would become dev_<user>_sec_research_agent, and an empty presets.name_prefix
+    # doesn't turn that off). Without it the bundle manages <catalog>.${var.schema}
+    # under its plain name, so ${var.schema} matches everywhere (prompts,
+    # artifacts, app env). The presets below keep the dev-mode behaviors that
+    # matter here. For per-developer isolation in a shared workspace, restore
+    # `mode: development` and reference ${resources.schemas.project_schema.name}
+    # instead of ${var.schema}.
+    presets:
+      trigger_pause_status: PAUSED
+      jobs_max_concurrent_runs: 4
+      tags:
+        environment: dev
+    variables:
+      catalog: sec_research_agent_dev
+      # Use a per-environment usage policy to split serverless usage by environment:
+      # usage_policy_id: <dev-usage-policy-id>
+
+  staging:
+    mode: production
+    # Workspace: set `workspace.host` here, or leave it out and provide
+    # DATABRICKS_HOST (the CI workflows read the repository variable
+    # STAGING_WORKSPACE_HOST) or a CLI profile.
+    variables:
+      catalog: sec_research_agent_staging
+      app_name: sec-research-agent-default
+      # Use a per-environment usage policy to split serverless usage by environment:
+      # usage_policy_id: <staging-usage-policy-id>
+    run_as:
+      user_name: ${workspace.current_user.userName}
+
+  prod:
+    mode: production
+    # Workspace: set `workspace.host` here, or leave it out and provide
+    # DATABRICKS_HOST (the CI workflows read the repository variable
+    # PROD_WORKSPACE_HOST) or a CLI profile.
+    variables:
+      catalog: sec_research_agent_prod
+      app_name: sec-research-agent-default
+      # Use a per-environment usage policy to split serverless usage by environment:
+      # usage_policy_id: <prod-usage-policy-id>
+    run_as:
+      user_name: ${workspace.current_user.userName}

@@ -1,0 +1,111 @@
+# PR checks for sec_research_agent — prompt registry policy, unit tests, bundle validation,
+# conditional eval gate.
+name: PR checks for sec_research_agent
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+defaults:
+  run:
+    working-directory: .
+
+env:
+  DATABRICKS_TOKEN: ${{ secrets.STAGING_WORKSPACE_TOKEN }}
+  # Workspace URL, from the repository variable STAGING_WORKSPACE_HOST (Settings > Secrets and
+  # variables > Actions > Variables). Leave it unset if databricks.yml sets
+  # targets.staging.workspace.host instead.
+  DATABRICKS_HOST: ${{ vars.STAGING_WORKSPACE_HOST }}
+
+jobs:
+  unit_tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+        working-directory: src/agents/default
+      # Requirement: every agent must run on a prompt registered in the MLflow
+      # Prompt Registry. This step checks each agent's setup without running it
+      # (eval gate present, app wired to a registered prompt, no prompt hardcoded
+      # in code), so a violation fails the PR in seconds. The eval gate below then
+      # verifies it on every evaluated request.
+      - name: Prompt registry policy
+        run: uv run python ../../../scripts/check_prompt_policy.py
+        working-directory: src/agents/default
+      # Exit 5 from pytest means "no tests collected" — pass until the project adds tests.
+      - run: uv run pytest ../../../tests/ || [ $? -eq 5 ]
+        working-directory: src/agents/default
+
+  validate_bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: databricks/setup-cli@2da6132749245fbffb3c10d57cec219de3669967 # v1.26.0
+      - name: Validate bundle for staging
+        run: databricks bundle validate -t staging
+
+  # Detect which production patterns are present in the project. hashFiles()
+  # isn't usable in job-level `if:` (it only works on a runner after checkout),
+  # so we do the check in a small dedicated job whose outputs gate the rest.
+  detect_patterns:
+    runs-on: ubuntu-latest
+    outputs:
+      has_eval: ${{ steps.check.outputs.has_eval }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - id: check
+        run: |
+          if find src/agents -name "gates.yml" -path "*/eval/gates.yml" 2>/dev/null | grep -q .; then
+            echo "has_eval=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_eval=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  eval_gate:
+    needs: [validate_bundle, detect_patterns]
+    if: ${{ needs.detect_patterns.outputs.has_eval == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: databricks/setup-cli@2da6132749245fbffb3c10d57cec219de3669967 # v1.26.0
+      - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3
+        with:
+          enable-cache: true
+      # PRs evaluate the branch's prompt as a registry version, because the
+      # `registered_prompt` gate (eval/gates.yml) rejects unregistered text.
+      # prompts/register.py registers prompts/system_prompt.md if no version has
+      # that text yet and moves no alias, so nothing an app serves changes. After
+      # the merge, the staging deploy finds the same version by its text,
+      # evaluates it and promotes it.
+      # LLM_ENDPOINT comes from the branch's bundle config, so a PR that bumps
+      # `llm_endpoint` in databricks.yml is evaluated on the new model and gated
+      # against the champion (the last passing run, on the old model). The job
+      # summary shows the comparison. CATALOG and SCHEMA locate the evaluation
+      # dataset (<catalog>.<schema>.finance_research_full).
+      - name: Resolve workspace host, model endpoint, prompt and project schema from the bundle
+        run: |
+          bundle_json=$(databricks bundle validate -t staging -o json)
+          # A host set in databricks.yml wins; otherwise DATABRICKS_HOST keeps the
+          # value of the repository variable set at the top of this workflow.
+          host=$(echo "$bundle_json" | jq -r '.workspace.host // empty')
+          if [ -n "$host" ]; then echo "DATABRICKS_HOST=$host" >> "$GITHUB_ENV"; fi
+          echo "SYSTEM_PROMPT_NAME=$(echo "$bundle_json" | jq -r '.variables.system_prompt_name.value')" >> "$GITHUB_ENV"
+          echo "LLM_ENDPOINT=$(echo "$bundle_json" | jq -r '.variables.llm_endpoint.value')" >> "$GITHUB_ENV"
+          echo "CATALOG=$(echo "$bundle_json" | jq -r '.variables.catalog.value')" >> "$GITHUB_ENV"
+          echo "SCHEMA=$(echo "$bundle_json" | jq -r '.variables.schema.value')" >> "$GITHUB_ENV"
+      - name: Register prompts and run eval gate for each agent
+        # evaluate_agent.py loads eval/gates.yml, runs mlflow.genai.evaluate on the
+        # MLflow evaluation dataset, compares challenger vs champion, and exits non-zero on failure.
+        run: |
+          for gates_file in $(find src/agents -name "gates.yml" -path "*/eval/gates.yml"); do
+            agent_dir=$(dirname "$(dirname "$gates_file")")
+            echo "Running eval gate for $agent_dir"
+            (
+              cd "$agent_dir" && uv sync --frozen \
+                && prompt_version=$(uv run python prompts/register.py --no-alias --print-version) \
+                && EVAL_PROMPT_VERSION="$prompt_version" uv run python eval/evaluate_agent.py
+            )
+          done

@@ -1,0 +1,6 @@
+command: ["uv", "run", "python", "app/start_server.py"]
+
+# The app's environment variables are defined in databricks.yml
+# (resources.apps.default.config.env), not here: this file is deployed verbatim,
+# so bundle variables like ${var.catalog} wouldn't be substituted, and the
+# bundle's config.env overrides this file's env in any case.

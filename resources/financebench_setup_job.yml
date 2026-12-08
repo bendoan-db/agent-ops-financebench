@@ -1,0 +1,122 @@
+# FinanceBench setup job: loads the data the agent and its evaluation need.
+#
+# One run takes a workspace from "bundle deployed" to "agent can answer and be
+# evaluated": it downloads the FinanceBench filings and questions from GitHub into
+# the sec_filings volume, parses and chunks the filings, builds the Vector Search
+# index, creates the MLflow evaluation datasets, registers the system prompt, and
+# grants the app's service principal access to all of it.
+#
+#   databricks bundle deploy -t dev                                   # creates the volume and this job
+#   databricks bundle run financebench_setup -t dev                   # everything; safe to re-run
+#   databricks bundle run financebench_setup -t dev --params PDF_LIMIT=0          # load all filings, not 100
+#   databricks bundle run financebench_setup -t dev --only grant_app_access       # one task
+#   databricks bundle run financebench_setup -t dev --params SKIP_DOWNLOAD=true   # after scripts/load_financebench_local.py
+#
+# Every task is idempotent. A re-run downloads only missing filings, parses only
+# new or changed ones, syncs the index, and rewrites only evaluation records that
+# changed. The first run is the slow one: parsing 100 filings calls a model per
+# page (ai_parse_document) and per chunk (ai_prep_search).
+#
+# Tasks (src/data/financebench/):
+#   download ──> parse_and_chunk ──> create_index ──> grant_app_access
+#       └──────> build_eval_datasets
+#   register_prompt
+#
+# If this workspace's serverless compute cannot reach GitHub, download on a laptop
+# and upload to the volume with scripts/load_financebench_local.py, then run the job
+# with SKIP_DOWNLOAD=true.
+
+variables:
+  financebench_ref:
+    description: Commit of github.com/patronus-ai/financebench to download (pinned so every environment gets the same corpus)
+    default: cc39aeb4afdf33909ee1412188bf89035950c2eb
+  financebench_pdf_limit:
+    # The 84 filings the evaluation questions cite are always loaded. The rest of
+    # the corpus is a fixed random draw up to this number; "0" loads all of it.
+    description: Number of FinanceBench filings to load into the volume and index ("0" = all)
+    default: "100"
+
+resources:
+  jobs:
+    financebench_setup:
+      name: sec-research-agent-financebench-setup
+      description: Loads the FinanceBench filings and questions, builds the Vector Search index and evaluation datasets, registers the prompt and grants the app access.
+      max_concurrent_runs: 1
+      queue:
+        enabled: true
+      tags:
+        project: sec_research_agent
+      # Job parameters reach every notebook task as widgets. Defaults come from the
+      # bundle, so the job builds exactly what the app and the eval job are wired to.
+      parameters:
+        - name: CATALOG
+          default: ${var.catalog}
+        - name: SCHEMA
+          default: ${var.schema}
+        - name: SEC_FILINGS_VOLUME
+          default: ${var.sec_filings_volume}
+        - name: FINANCEBENCH_REPO
+          default: patronus-ai/financebench
+        - name: FINANCEBENCH_REF
+          default: ${var.financebench_ref}
+        - name: PDF_LIMIT
+          default: ${var.financebench_pdf_limit}
+        - name: SKIP_DOWNLOAD
+          default: "false"
+        # Debugging: parse at most this many filings in this run (empty = all).
+        - name: PARSE_LIMIT
+          default: ""
+        - name: PARSE_BATCH_SIZE
+          default: "8"
+        - name: VECTOR_SEARCH_ENDPOINT
+          default: ${var.vector_search_endpoint}
+        - name: VECTOR_SEARCH_INDEX
+          default: ${var.vector_search_index}
+        - name: VECTOR_SEARCH_EMBEDDING_ENDPOINT
+          default: ${var.vector_search_embedding_endpoint}
+        - name: SYSTEM_PROMPT_NAME
+          default: ${var.system_prompt_name}
+        - name: EVAL_EXPERIMENT_NAME
+          default: /Shared/sec_research_agent_default_eval
+        - name: APP_NAME
+          default: ${var.app_name}
+      tasks:
+        - task_key: download
+          notebook_task:
+            notebook_path: ../src/data/financebench/download.py
+          timeout_seconds: 3600
+
+        - task_key: parse_and_chunk
+          depends_on:
+            - task_key: download
+          notebook_task:
+            notebook_path: ../src/data/financebench/parse_and_chunk.py
+          # The first run parses every filing; later runs only new or changed ones.
+          timeout_seconds: 21600
+
+        - task_key: create_index
+          depends_on:
+            - task_key: parse_and_chunk
+          notebook_task:
+            notebook_path: ../src/data/financebench/create_index.py
+          # Creating the endpoint and the first sync take the longest.
+          timeout_seconds: 7200
+
+        - task_key: build_eval_datasets
+          depends_on:
+            - task_key: download
+          notebook_task:
+            notebook_path: ../src/data/financebench/build_eval_datasets.py
+          timeout_seconds: 3600
+
+        - task_key: register_prompt
+          notebook_task:
+            notebook_path: ../src/data/financebench/register_prompt.py
+          timeout_seconds: 3600
+
+        - task_key: grant_app_access
+          depends_on:
+            - task_key: create_index
+          notebook_task:
+            notebook_path: ../src/data/financebench/grant_app_access.py
+          timeout_seconds: 3600

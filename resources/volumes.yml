@@ -1,0 +1,18 @@
+resources:
+  volumes:
+    artifacts:
+      catalog_name: ${var.catalog}
+      schema_name: ${var.schema}
+      name: artifacts
+      volume_type: MANAGED
+      comment: "MLflow artifacts for ${bundle.name}"
+    # SEC filing PDFs (FinanceBench), downloaded by the financebench_setup job.
+    # PDFs sit at the volume root, which is what the agent lists as its filings
+    # catalog; `_financebench/` holds the question files and the download manifest.
+    # Keep the name in step with var.sec_filings_volume (resources/vector_search.yml).
+    sec_filings:
+      catalog_name: ${var.catalog}
+      schema_name: ${var.schema}
+      name: sec_filings
+      volume_type: MANAGED
+      comment: "SEC filing PDFs (FinanceBench corpus) for ${bundle.name}"

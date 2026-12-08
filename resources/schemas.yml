@@ -1,0 +1,12 @@
+resources:
+  schemas:
+    project_schema:
+      catalog_name: ${var.catalog}
+      name: ${var.schema}
+      comment: "Resources, traces, and artifacts for ${bundle.name}"
+      # No grants here. The app's service principal needs USE SCHEMA + EXECUTE on
+      # this schema (to load its system prompt from the MLflow Prompt Registry),
+      # READ VOLUME on the filings volume and SELECT on the Vector Search index.
+      # The financebench_setup job's `grant_app_access` task grants all of them
+      # once the app and the index exist. Declaring the grant here would make the
+      # schema depend on the app, which blocks a first deploy.

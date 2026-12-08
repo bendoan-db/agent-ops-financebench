@@ -1,0 +1,58 @@
+# Evaluation job for the default agent.
+#
+# Runs src/agents/default/eval/evaluate_agent.py as a serverless notebook task: it
+# evaluates one agent version on an MLflow evaluation dataset, compares it with
+# the champion and applies eval/gates.yml. The run fails if the gates fail.
+#
+#   databricks bundle deploy -t dev --select jobs.default_eval     # this job only
+#   databricks bundle run default_eval -t dev                      # full dataset, gate run
+#   databricks bundle run default_eval -t dev \
+#     --params EVAL_DATASET=<catalog>.<schema>.finance_research_sample   # 10-question pilot
+#
+# The job parameters are the harness parameters (see the notebook header). Their
+# defaults come from the bundle, so the job evaluates what the bundle deploys:
+# the same model endpoint, prompt and retrieval index as the app.
+resources:
+  jobs:
+    default_eval:
+      name: sec-research-agent-default-eval
+      description: Evaluates the default agent on an MLflow evaluation dataset and applies eval/gates.yml.
+      max_concurrent_runs: 1
+      queue:
+        enabled: true
+      tags:
+        project: sec_research_agent
+        agent: default
+      parameters:
+        - name: EVAL_DATASET
+          default: ${var.catalog}.${var.schema}.finance_research_full
+        - name: EVAL_EXPERIMENT_NAME
+          default: /Shared/sec_research_agent_default_eval
+        - name: LLM_ENDPOINT
+          default: ${var.llm_endpoint}
+        - name: SYSTEM_PROMPT_NAME
+          default: ${var.system_prompt_name}
+        - name: EVAL_PROMPT_ALIAS
+          default: ${var.system_prompt_alias}
+        - name: EVAL_PROMPT_VERSION
+          default: ""
+        - name: VECTOR_SEARCH_INDEX
+          default: ${var.vector_search_index}
+        - name: SEC_FILINGS_VOLUME
+          default: ${var.sec_filings_volume}
+        - name: EVAL_LIMIT
+          default: ""
+        - name: EVAL_WHAT_IF
+          default: "false"
+        - name: EVAL_BASELINE_RUN_ID
+          default: ""
+        - name: EVAL_REUSE
+          default: "false"
+        - name: PROMOTE_PROMPT
+          default: "false"
+      tasks:
+        - task_key: evaluate
+          notebook_task:
+            notebook_path: ../src/agents/default/eval/evaluate_agent.py
+          # A full run takes about 20 minutes; fail a hung run instead of waiting.
+          timeout_seconds: 5400

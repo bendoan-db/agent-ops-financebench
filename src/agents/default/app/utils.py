@@ -1,0 +1,110 @@
+"""Utilities for the default agent server.
+
+Stream processing, session handling, and workspace client helpers.
+"""
+
+import logging
+from typing import Any, AsyncGenerator, AsyncIterator, Optional
+
+import json
+
+from databricks.sdk import WorkspaceClient
+from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
+from mlflow.genai.agent_server import get_request_headers
+from mlflow.types.responses import (
+    ResponsesAgentRequest,
+    ResponsesAgentStreamEvent,
+    create_text_delta,
+    output_to_responses_items_stream,
+)
+
+
+def get_session_id(request: ResponsesAgentRequest) -> str | None:
+    """Extract session/conversation ID from the request."""
+    ctx = getattr(request, "context", None)
+    if ctx and getattr(ctx, "conversation_id", None):
+        return ctx.conversation_id
+    custom = getattr(request, "custom_inputs", None)
+    if custom and isinstance(custom, dict):
+        return custom.get("session_id")
+    return None
+
+
+def get_user_id(request: ResponsesAgentRequest) -> str | None:
+    """Extract the user ID from the request (scopes long-term memory per user)."""
+    custom = getattr(request, "custom_inputs", None)
+    if custom and isinstance(custom, dict) and custom.get("user_id"):
+        return custom["user_id"]
+    ctx = getattr(request, "context", None)
+    if ctx and getattr(ctx, "user_id", None):
+        return ctx.user_id
+    return None
+
+
+def get_user_workspace_client() -> WorkspaceClient:
+    """Get a WorkspaceClient authenticated as the requesting user (on-behalf-of)."""
+    token = get_request_headers().get("x-forwarded-access-token")
+    return WorkspaceClient(token=token, auth_type="pat")
+
+
+def get_databricks_host() -> Optional[str]:
+    """Get the Databricks workspace host URL."""
+    try:
+        w = WorkspaceClient()
+        return w.config.host
+    except Exception as e:
+        logging.exception(f"Error getting Databricks host: {e}")
+        return None
+
+
+def message_text(content: Any) -> str:
+    """Text of a chat message's content.
+
+    Models differ here: some return a plain string, others (e.g. Claude with
+    reasoning) a list of content blocks such as
+    [{"type": "reasoning", ...}, {"type": "text", "text": "..."}]. Only the text
+    blocks are part of the answer; reasoning blocks are not shown to the user.
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            block if isinstance(block, str) else (block.get("text") or "")
+            for block in content
+            if isinstance(block, str) or (isinstance(block, dict) and block.get("type") == "text")
+        )
+    return "" if content is None else str(content)
+
+
+def _for_responses_output(msg: Any) -> Any:
+    """A copy of an AI message with plain-string content, for conversion to
+    Responses items. The original (with its reasoning blocks) stays untouched in
+    graph state, where the model needs it on the next turn of a tool loop."""
+    if isinstance(msg, AIMessage) and not isinstance(msg.content, str):
+        return msg.model_copy(update={"content": message_text(msg.content)})
+    return msg
+
+
+async def process_agent_astream_events(
+    async_stream: AsyncIterator[Any],
+) -> AsyncGenerator[ResponsesAgentStreamEvent, None]:
+    """Process LangGraph agent stream events into ResponsesAgentStreamEvent objects."""
+    async for event in async_stream:
+        if event[0] == "updates":
+            for node_data in event[1].values():
+                if len(node_data.get("messages", [])) > 0:
+                    for msg in node_data["messages"]:
+                        if isinstance(msg, ToolMessage) and not isinstance(msg.content, str):
+                            msg.content = json.dumps(msg.content)
+                    messages = [_for_responses_output(msg) for msg in node_data["messages"]]
+                    for item in output_to_responses_items_stream(messages):
+                        yield item
+        elif event[0] == "messages":
+            try:
+                chunk = event[1][0]
+                if isinstance(chunk, AIMessageChunk) and (delta := message_text(chunk.content)):
+                    yield ResponsesAgentStreamEvent(
+                        **create_text_delta(delta=delta, item_id=chunk.id)
+                    )
+            except Exception as e:
+                logging.exception(f"Error processing stream event: {e}")

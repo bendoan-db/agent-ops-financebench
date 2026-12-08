@@ -1,0 +1,33 @@
+# SEC filings retrieval corpus.
+#
+# The corpus lives in the project schema and is built by the `financebench_setup`
+# job (resources/financebench_setup_job.yml): it downloads the FinanceBench
+# filings into the `sec_filings` volume, parses and chunks them into the
+# `sec_filings_chunks` table, and creates the Vector Search endpoint and the
+# Delta Sync index named below (managed embeddings, hybrid-search capable).
+#
+# The endpoint and index are created by that job rather than declared as bundle
+# resources: a Delta Sync index needs its source table, which only exists after
+# the job has parsed the filings. `bundle destroy` therefore leaves the endpoint,
+# the index and the two tables in place; drop them by hand if you want them gone.
+#
+# To point a target at a different corpus, override these variables under that
+# target. Runtime code (src/agents/default/retrieval.py) reads VECTOR_SEARCH_INDEX
+# and SEC_FILINGS_VOLUME from the app env (databricks.yml) and falls back to the
+# same names in <CATALOG>.<SCHEMA>.
+
+variables:
+  vector_search_endpoint:
+    # A standard endpoint: retrieval.py filters by file name with dictionary-form
+    # filters, which storage-optimized endpoints do not accept.
+    description: Vector Search endpoint that hosts the filings index (created by the setup job if missing)
+    default: sec-research-agent-vs
+  vector_search_index:
+    description: Vector Search index of chunked SEC filings (created by the setup job)
+    default: ${var.catalog}.${var.schema}.sec_filings_chunks_index
+  vector_search_embedding_endpoint:
+    description: Embedding endpoint the index uses for documents and queries (managed embeddings)
+    default: databricks-qwen3-embedding-0-6b
+  sec_filings_volume:
+    description: UC volume with the source filing PDFs; its listing is the agent's filings catalog
+    default: ${var.catalog}.${var.schema}.sec_filings

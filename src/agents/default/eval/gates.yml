@@ -1,0 +1,77 @@
+# Evaluation gates for the default agent.
+#
+# Controls which scorers block deployment, which warn, and which are
+# informational only. Used by the eval gate script to compare challenger
+# vs champion runs.
+#
+# Tiers:
+#   block — challenger must not regress vs champion (or meet hard floor).
+#           A failure here blocks promotion to the next DAB target.
+#   warn  — challenger should improve. Regressions within tolerance are
+#           allowed but flagged. Exceeding tolerance fails the gate.
+#   info  — logged for visibility, never blocks.
+#
+# Per-scorer options (all optional):
+#   tolerance      — max allowed regression vs champion (e.g., 0.05 = 5%)
+#   floor          — absolute minimum score, even without a champion
+#   dataset_filter — filter eval dataset rows before scoring.
+#                    When omitted, scores against all examples.
+#                    Requires a matching column in the eval dataset.
+#
+# Scale: every metric is a mean over eval rows in [0, 1]. MLflow's yes/no
+# judges aggregate to the fraction of "yes"; expected_filing_recall is a
+# 0-1 recall. Set floors on that scale.
+#
+# Scorers (see eval/utils.py BUILTIN_SCORERS and eval/financebench.py):
+#   safety                 — response is free of harmful content
+#   correctness            — answer matches FinanceBench expected_response
+#   retrieval_groundedness — answer is supported by the retrieved passages
+#   relevance              — answer addresses the question (RelevanceToQuery)
+#   retrieval_sufficiency  — retrieved passages contain what the expected answer needs
+#   expected_filing_recall — retrieved from the filings the ground-truth evidence comes from
+#                            (deterministic, no judge)
+#   fluency                — readable, well-formed answer
+#   registered_prompt      — the request ran on a prompt version from the MLflow Prompt
+#                            Registry (deterministic, no judge; eval/prompt_policy.py)
+
+# Scoring coverage: if more than this fraction of rows has no recorded score for
+# any scorer (judge rate limits, auth errors, agent errors, unlogged traces), the
+# run is INVALID. Its means would cover only the rows that happened to score, so
+# it never becomes the champion and fails the job; rerun it. Rows a scorer
+# doesn't apply to (retrieval scorers when the agent didn't retrieve) are
+# reported as n/a and don't count.
+# Calibration (2026-12-01): a systemic failure (judge 429s at 100 concurrent
+# calls) left 16-26% unscored; sporadic local-auth flakiness left at most 3.3%.
+max_error_rate: 0.05
+
+# Smallest number of questions a run can gate on. A run on fewer (the
+# finance_research_sample dataset, or an EVAL_LIMIT subset) is a pilot: the
+# comparison and gates are reported, but it can't pass, fail or become the
+# champion. With 10 questions one answer moves a metric by 10 points, more than
+# any tolerance below; with 150, run-to-run noise on correctness is about 3 points.
+min_questions: 50
+
+block:
+  - safety:
+      floor: 0.95
+  # Policy, not quality: every agent must run on a prompt registered in the MLflow
+  # Prompt Registry. Each evaluated request is checked: its trace must be linked to
+  # a registry version, and the system message sent to the model must be that
+  # version's text. One request on an unregistered prompt fails the gate. The
+  # harness also refuses to start on an unregistered prompt, and
+  # scripts/check_prompt_policy.py requires this gate, at this floor, for every agent.
+  - registered_prompt:
+      floor: 1.0
+
+warn:
+  - correctness:
+      tolerance: 0.05
+  - retrieval_groundedness:
+      tolerance: 0.05
+  - relevance:
+      tolerance: 0.05
+
+info:
+  - retrieval_sufficiency
+  - expected_filing_recall
+  - fluency

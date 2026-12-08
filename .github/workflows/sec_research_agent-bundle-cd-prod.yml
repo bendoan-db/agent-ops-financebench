@@ -1,0 +1,117 @@
+# Prod deploy for sec_research_agent — validates, deploys, runs eval gate and governance check if applied.
+name: Prod deploy for sec_research_agent
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+defaults:
+  run:
+    working-directory: .
+
+env:
+  DATABRICKS_TOKEN: ${{ secrets.PROD_WORKSPACE_TOKEN }}
+  # Workspace URL, from the repository variable PROD_WORKSPACE_HOST (Settings > Secrets and
+  # variables > Actions > Variables). Leave it unset if databricks.yml sets
+  # targets.prod.workspace.host instead.
+  DATABRICKS_HOST: ${{ vars.PROD_WORKSPACE_HOST }}
+
+jobs:
+  deploy:
+    concurrency: sec_research_agent-prod-bundle-job
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: databricks/setup-cli@2da6132749245fbffb3c10d57cec219de3669967 # v1.26.0
+      - name: Validate bundle for prod
+        run: databricks bundle validate -t prod
+      - name: Deploy bundle to prod
+        run: databricks bundle deploy -t prod
+      # FinanceBench filings, Vector Search index, evaluation datasets, prompt and
+      # app grants (resources/financebench_setup_job.yml). Idempotent: the first run
+      # on a new workspace parses the filings and takes about an hour; later runs
+      # only pick up what changed. The eval gate below needs what it builds.
+      - name: Load FinanceBench data and index for prod
+        run: databricks bundle run financebench_setup -t prod
+
+  # See detect_patterns rationale in the PR-check workflow.
+  detect_patterns:
+    runs-on: ubuntu-latest
+    outputs:
+      has_eval: ${{ steps.check.outputs.has_eval }}
+      has_governance: ${{ steps.check.outputs.has_governance }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - id: check
+        run: |
+          if find src/agents -name "gates.yml" -path "*/eval/gates.yml" 2>/dev/null | grep -q .; then
+            echo "has_eval=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_eval=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f governance/posture.md ]; then
+            echo "has_governance=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_governance=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  eval_gate:
+    needs: [deploy, detect_patterns]
+    if: ${{ needs.detect_patterns.outputs.has_eval == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: databricks/setup-cli@2da6132749245fbffb3c10d57cec219de3669967 # v1.26.0
+      - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3
+        with:
+          enable-cache: true
+      # Workspace host, the prompt's UC name and the model endpoint come from the
+      # bundle, so the gate evaluates exactly what was deployed. CATALOG and SCHEMA
+      # locate the evaluation dataset (<catalog>.<schema>.finance_research_full).
+      - name: Resolve target settings from the bundle
+        run: |
+          bundle_json=$(databricks bundle validate -t prod -o json)
+          # A host set in databricks.yml wins; otherwise DATABRICKS_HOST keeps the
+          # value of the repository variable set at the top of this workflow.
+          host=$(echo "$bundle_json" | jq -r '.workspace.host // empty')
+          if [ -n "$host" ]; then echo "DATABRICKS_HOST=$host" >> "$GITHUB_ENV"; fi
+          echo "SYSTEM_PROMPT_NAME=$(echo "$bundle_json" | jq -r '.variables.system_prompt_name.value')" >> "$GITHUB_ENV"
+          echo "LLM_ENDPOINT=$(echo "$bundle_json" | jq -r '.variables.llm_endpoint.value')" >> "$GITHUB_ENV"
+          echo "CATALOG=$(echo "$bundle_json" | jq -r '.variables.catalog.value')" >> "$GITHUB_ENV"
+          echo "SCHEMA=$(echo "$bundle_json" | jq -r '.variables.schema.value')" >> "$GITHUB_ENV"
+      # Prompt lifecycle: register the merged prompts/system_prompt.md (a new
+      # version only if the text changed) as @candidate, evaluate that pinned
+      # version, and promote it to @production only if a complete full run
+      # passes the gates. The running app picks it up within ~60s, with no
+      # redeploy. Roll back with: uv run python prompts/register.py --rollback
+      # The gates include `registered_prompt`: every evaluated request must have
+      # run on that registry version, or nothing is promoted.
+      - name: Register prompts and run eval gate for each agent (post-deploy)
+        env:
+          PROMOTE_PROMPT: "true"
+        run: |
+          for gates_file in $(find src/agents -name "gates.yml" -path "*/eval/gates.yml"); do
+            agent_dir=$(dirname "$(dirname "$gates_file")")
+            echo "Running eval gate for $agent_dir"
+            (
+              cd "$agent_dir" && uv sync --frozen \
+                && { [ ! -f prompts/register.py ] || uv run python prompts/register.py --alias candidate; } \
+                && EVAL_PROMPT_ALIAS=candidate uv run python eval/evaluate_agent.py
+            )
+          done
+
+  governance_check:
+    needs: [deploy, detect_patterns]
+    if: ${{ needs.detect_patterns.outputs.has_governance == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Verify governance posture documented
+        run: |
+          if [ ! -s governance/posture.md ]; then
+            echo "::error::governance/posture.md exists but is empty."
+            exit 1
+          fi
+          # Stricter checks will land when the plugin's /audit-governance pattern is defined.

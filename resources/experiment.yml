@@ -1,0 +1,14 @@
+resources:
+  experiments:
+    experiment:
+      # Flat path under /Shared/ so the deploy doesn't depend on a pre-created
+      # parent directory. Group experiments by bundle.name when browsing.
+      name: /Shared/${bundle.name}_${bundle.target}
+      artifact_location: dbfs:/Volumes/${var.catalog}/${var.schema}/artifacts
+      tags:
+        - key: project
+          value: sec_research_agent
+        - key: environment
+          value: ${bundle.target}
+        - key: agent
+          value: default

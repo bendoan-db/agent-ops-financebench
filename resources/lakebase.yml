@@ -1,0 +1,74 @@
+# Agent memory on Lakebase (Autoscaling Postgres). Optional, off by default.
+#
+# To turn it on, uncomment the `./resources/lakebase.yml` line under `include` in
+# databricks.yml and deploy. This file then:
+#   - creates the Lakebase project,
+#   - sets LAKEBASE_ENDPOINT (and the memory embedding endpoint) in the app env,
+#   - gives the app's service principal access to the database.
+# Without it the agent answers normally and the memory tools report that memory
+# is not configured. See docs/setup.md section 2e for the one-time grant the app
+# needs on schema `public`.
+resources:
+  postgres_projects:
+    memory:
+      project_id: sec-research-agent-memory
+      display_name: sec_research_agent agent memory
+      pg_version: 17
+      # Sizing for the auto-created `production` branch read-write endpoint.
+      # Small autoscaling range suits an OLTP agent-memory workload; scale-to-zero
+      # is configured per target below (enabled on dev, off on staging and prod).
+      default_endpoint_settings:
+        autoscaling_limit_min_cu: 0.5
+        autoscaling_limit_max_cu: 2
+      # Usage tracking: Lakebase usage takes its tags from the serverless usage policy.
+      # budget_policy_id: ${var.usage_policy_id}  # TODO: wire with scripts/enable_usage_policy.py — see docs/usage-tracking.md
+
+# The app (databricks.yml) gets its memory settings per target: a bundle resource
+# can only be defined in one file, but a target may add to it. These entries are
+# appended to the app's env and resources lists. The anchor on the dev target is
+# reused by staging and prod.
+targets:
+  dev:
+    resources:
+      apps:
+        default: &lakebase_app
+          config:
+            env:
+              # The auto-created read-write endpoint on the default `production`
+              # branch. Verify with:
+              #   databricks postgres list-endpoints projects/sec-research-agent-memory/branches/production
+              - name: LAKEBASE_ENDPOINT
+                value: projects/sec-research-agent-memory/branches/production/endpoints/primary
+              - name: DATABRICKS_EMBEDDING_ENDPOINT
+                value: databricks-gte-large-en  # long-term memory semantic search (1024 dims)
+          resources:
+            - name: "memory"
+              postgres:
+                branch: ${resources.postgres_projects.memory.id}/branches/production
+                # The database *resource id* is hyphenated (databricks-postgres); the
+                # Postgres database name it maps to is databricks_postgres.
+                database: ${resources.postgres_projects.memory.id}/branches/production/databases/databricks-postgres
+                permission: "CAN_CONNECT_AND_CREATE"
+      postgres_projects:
+        memory:
+          # Scale the memory endpoint to zero after 5 min idle to save cost in dev.
+          default_endpoint_settings:
+            suspend_timeout_duration: 300s
+  staging:
+    resources:
+      apps:
+        default: *lakebase_app
+      postgres_projects:
+        memory:
+          # Keep the memory endpoint always-on in staging to avoid cold-start latency.
+          default_endpoint_settings:
+            no_suspension: true
+  prod:
+    resources:
+      apps:
+        default: *lakebase_app
+      postgres_projects:
+        memory:
+          # Keep the memory endpoint always-on in prod to avoid cold-start latency.
+          default_endpoint_settings:
+            no_suspension: true

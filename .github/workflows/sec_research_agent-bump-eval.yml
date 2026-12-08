@@ -1,0 +1,81 @@
+# Evaluate a model or prompt bump for every agent, without changing what is deployed.
+#
+# Run it from the Actions tab with a candidate model endpoint and/or prompt alias.
+# For each agent it evaluates the target's production configuration (or reuses its
+# last evaluation), evaluates the candidate on the same questions, and writes a
+# comparison to the job summary: what changed, every metric side by side, latency
+# and tokens, and which questions were fixed or regressed. The job fails if any
+# agent's candidate breaks its gates (eval/gates.yml).
+#
+# Nothing is promoted. To adopt a bump, change `llm_endpoint` in databricks.yml (or
+# promote the prompt) in a PR; the PR checks then gate it against the champion.
+name: Bump evaluation for sec_research_agent
+
+on:
+  workflow_dispatch:
+    inputs:
+      llm_endpoint:
+        description: "Candidate model endpoint (model bump), e.g. databricks-claude-sonnet-5-5"
+        required: false
+      prompt_alias:
+        description: "Candidate prompt alias (prompt bump), e.g. candidate"
+        required: false
+      dataset:
+        description: "Evaluation dataset (empty = finance_research_full). finance_research_sample is a 10-question pilot"
+        required: false
+      target:
+        description: "Target whose workspace and production configuration are the baseline"
+        type: choice
+        options: [staging, prod]
+        default: staging
+
+defaults:
+  run:
+    working-directory: .
+
+env:
+  DATABRICKS_TOKEN: ${{ inputs.target == 'prod' && secrets.PROD_WORKSPACE_TOKEN || secrets.STAGING_WORKSPACE_TOKEN }}
+  # Workspace URL, from the repository variables STAGING_WORKSPACE_HOST / PROD_WORKSPACE_HOST.
+  # Leave them unset if databricks.yml sets workspace.host for the targets instead.
+  DATABRICKS_HOST: ${{ inputs.target == 'prod' && vars.PROD_WORKSPACE_HOST || vars.STAGING_WORKSPACE_HOST }}
+
+jobs:
+  bump_eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: databricks/setup-cli@2da6132749245fbffb3c10d57cec219de3669967 # v1.26.0
+      - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3
+        with:
+          enable-cache: true
+      # The baseline is what the target runs today: its model endpoint and the
+      # prompt's @production alias. CATALOG and SCHEMA locate the evaluation datasets.
+      - name: Resolve target settings from the bundle
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          bundle_json=$(databricks bundle validate -t "$TARGET" -o json)
+          # A host set in databricks.yml wins; otherwise DATABRICKS_HOST keeps the
+          # value of the repository variable set at the top of this workflow.
+          host=$(echo "$bundle_json" | jq -r '.workspace.host // empty')
+          if [ -n "$host" ]; then echo "DATABRICKS_HOST=$host" >> "$GITHUB_ENV"; fi
+          echo "SYSTEM_PROMPT_NAME=$(echo "$bundle_json" | jq -r '.variables.system_prompt_name.value')" >> "$GITHUB_ENV"
+          echo "LLM_ENDPOINT=$(echo "$bundle_json" | jq -r '.variables.llm_endpoint.value')" >> "$GITHUB_ENV"
+          echo "CATALOG=$(echo "$bundle_json" | jq -r '.variables.catalog.value')" >> "$GITHUB_ENV"
+          echo "SCHEMA=$(echo "$bundle_json" | jq -r '.variables.schema.value')" >> "$GITHUB_ENV"
+      - name: Install agent environments
+        run: |
+          for harness in src/agents/*/eval/evaluate_agent.py; do
+            (cd "$(dirname "$(dirname "$harness")")" && uv sync --frozen)
+          done
+      - name: Evaluate the bump for every agent
+        env:
+          CANDIDATE_LLM_ENDPOINT: ${{ inputs.llm_endpoint }}
+          CANDIDATE_PROMPT_ALIAS: ${{ inputs.prompt_alias }}
+          EVAL_DATASET_NAME: ${{ inputs.dataset }}
+        run: |
+          args=()
+          if [ -n "$CANDIDATE_LLM_ENDPOINT" ]; then args+=(--llm-endpoint "$CANDIDATE_LLM_ENDPOINT"); fi
+          if [ -n "$CANDIDATE_PROMPT_ALIAS" ]; then args+=(--prompt-alias "$CANDIDATE_PROMPT_ALIAS"); fi
+          if [ -n "$EVAL_DATASET_NAME" ]; then args+=(--dataset "$EVAL_DATASET_NAME"); fi
+          python3 scripts/bump_eval.py "${args[@]}"
