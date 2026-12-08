@@ -1,0 +1,45 @@
+.DS_Store
+__pycache__/
+# local bundle files
+**/.databricks/*
+.idea
+.vscode
+mlruns
+*.db
+.dbx
+# Local env / secrets (use .env.example as a template)
+.env
+# Exclude local environment directory
+venv
+.venv
+.ruff_cache
+.pytest_cache
+# Exclude local distribution/packaging directories
+*.egg-info/
+build
+dist
+
+# Local IDE / editor files
+*.code-workspace
+.history/
+.cursor/
+.windsurf/
+.zed/
+.fleet/
+.project
+.settings/
+*.swp
+*.swo
+*~
+
+# Locally installed AI agent skills (symlinks into .databricks/aitools/skills,
+# reinstalled per machine via `databricks aitools` / ai-dev-kit)
+/skills/
+.claude/skills/
+.agents/skills/
+.ai-dev-kit/
+# Claude Code per-user settings (.claude/settings.json stays committable)
+.claude/settings.local.json
+
+# FinanceBench files downloaded by scripts/load_financebench_local.py
+.financebench_cache/
